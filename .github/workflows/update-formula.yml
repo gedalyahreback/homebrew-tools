@@ -4,29 +4,60 @@ on:
   repository_dispatch:
     types: [update-formula]
 
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: formula-update
+  cancel-in-progress: false
+
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: main
 
-      - name: Update formula
+      - name: Validate release metadata and update formula
+        env:
+          TAG: ${{ github.event.client_payload.tag }}
+          SHA: ${{ github.event.client_payload.sha256 }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
-          TAG="${{ github.event.client_payload.tag }}"
-          SHA="${{ github.event.client_payload.sha256 }}"
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SHA" =~ ^[0-9a-f]{64}$ ]]
+          gh release view "$TAG" --repo gedalyahreback/screenshot-renamer >/dev/null
           URL="https://github.com/gedalyahreback/screenshot-renamer/archive/refs/tags/${TAG}.tar.gz"
+          ARCHIVE="$(mktemp)"
+          trap 'rm -f "$ARCHIVE"' EXIT
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 "$URL" -o "$ARCHIVE"
+          printf '%s  %s\n' "$SHA" "$ARCHIVE" | sha256sum --check --status
+          sed -i "s|url \".*\"|url \"${URL}\"|" Formula/screenshot-renamer.rb
+          sed -i "s|sha256 \".*\"|sha256 \"${SHA}\"|" Formula/screenshot-renamer.rb
 
-          sed -i "s|url ".*"|url "${URL}"|" Formula/screenshot-renamer.rb
-          sed -i "s|sha256 ".*"|sha256 "${SHA}"|" Formula/screenshot-renamer.rb
-
-      - name: Commit and push
+      - name: Propose formula update (owner review required)
+        env:
+          TAG: ${{ github.event.client_payload.tag }}
+          SHA: ${{ github.event.client_payload.sha256 }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
-          TAG="${{ github.event.client_payload.tag }}"
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SHA" =~ ^[0-9a-f]{64}$ ]]
+          git diff --quiet -- Formula/screenshot-renamer.rb && exit 0
+          BRANCH="automation/formula-$TAG-${SHA:0:12}"
+          if [[ -n "$(gh pr list --state open --head "$BRANCH" --base main --json number --jq '.[].number')" ]]; then exit 0; fi
+          git switch -c "$BRANCH"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Formula/screenshot-renamer.rb
           git commit -m "Update screenshot-renamer to ${TAG}"
-          git push
+          git push origin "HEAD:refs/heads/$BRANCH"
+          gh pr create --draft --base main --head "$BRANCH" --title "Update screenshot-renamer to $TAG" --body "Release tag and source archive SHA-256 verified. Owner review and approval required; do not auto-merge."
